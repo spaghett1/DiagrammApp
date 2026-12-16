@@ -21,14 +21,29 @@ const simbar = document.getElementById('simbar');
 const simWord = document.getElementById('simWord');
 const simVerdict = document.getElementById('simVerdict');
 const simView = document.getElementById('simView');
+const dlg = document.getElementById('dlg');
 const STORAGE_KEY = 'zustandsdiagrammApp.v1';
 
-const C = {
-  fill: '#eef3ff', stroke: '#3b5bdb', text: '#1b1f2a',
-  line: '#4a4f5c', sel: '#e8590c', pseudo: '#1b1f2a',
-  active: '#fff3bf', activeStroke: '#f08c00',
-  ok: '#2f9e44', okFill: '#d3f9d8', bad: '#e03131', badFill: '#ffe3e3',
+const PALETTES = {
+  // Tinte auf Papier; Orange nur für Auswahl, Gelb/Grün/Rot für die Simulation
+  light: {
+    fill: '#ffffff', stroke: '#22252d', text: '#16181d',
+    line: '#4d525d', sel: '#f2541b', pseudo: '#22252d',
+    active: '#fff4cc', activeStroke: '#e0a100',
+    ok: '#23803a', okFill: '#e3f6e7', bad: '#c4302b', badFill: '#fdeceb',
+    bg: '#fbfbf9', grid: '#dcdcd5', shadow: 0.13,
+  },
+  dark: {
+    fill: '#1d2028', stroke: '#d9dce3', text: '#eceef2',
+    line: '#9aa0ad', sel: '#ff7a45', pseudo: '#d9dce3',
+    active: '#3d3214', activeStroke: '#ffcc4d',
+    ok: '#6fdc85', okFill: '#173322', bad: '#ff8a85', badFill: '#3b1d1d',
+    bg: '#13151b', grid: '#262a33', shadow: 0.45,
+  },
 };
+let C = PALETTES.light;
+const THEME_KEY = 'zustandsdiagrammApp.theme';
+const CLIP_KEY = 'zustandsdiagrammApp.clip';
 const FONT_FAMILY = '"Segoe UI", system-ui, sans-serif';
 const GRID = 10;
 
@@ -57,7 +72,14 @@ const EPS_ALIASES = new Set(['ε', 'eps', 'epsilon', 'λ', 'lambda']);
 const RUN_LIMIT = { dfa: 100000, nfa: 100000, mealy: 100000, moore: 100000, pda: 500, tm: 10000 };
 
 let model = emptyModel();
-let selected = null;          // {kind: 'state'|'transition', id}
+let selected = null;          // {kind: 'state'|'transition', id} oder {kind: 'multi', ids: [Zustände], tids: [Übergänge]}
+let selSet = new Set();       // ausgewählte Zustände (für das Zeichnen)
+let selTSet = new Set();      // ausgewählte Übergänge (für das Zeichnen)
+let spaceDown = false;        // Leertaste gedrückt: Ziehen verschiebt die Ansicht
+let clip = null, pasteCount = 0;
+let regexText = '', plusMode = 'union', regexOut = null;
+let compareB = null, cmpOut = null;
+let themePref = 'system';
 let mode = 'select';
 let view = { x: 0, y: 0, k: 1 };
 let drag = null;
@@ -94,6 +116,34 @@ function realStates() { return model.states.filter(s => s.type === 'state'); }
 function normalizeModel(m) {
   const d = emptyModel();
   return { ...d, ...m, kind: KINDS[m.kind] ? m.kind : 'uml' };
+}
+
+/** Führt fn mit einem anderen Modell als „aktuellem“ aus (für Algorithmen auf Automat B) */
+function withModel(m, fn) {
+  const prev = model;
+  model = normalizeModel(m);
+  try { return fn(); } finally { model = prev; }
+}
+
+/** Ids der ausgewählten Zustände */
+function selStateIds() {
+  if (!selected) return new Set();
+  if (selected.kind === 'multi') return new Set(selected.ids);
+  return selected.kind === 'state' ? new Set([selected.id]) : new Set();
+}
+/** Ids der ausgewählten Übergänge */
+function selTransIds() {
+  if (!selected) return new Set();
+  if (selected.kind === 'multi') return new Set(selected.tids || []);
+  return selected.kind === 'transition' ? new Set([selected.id]) : new Set();
+}
+function selectionOf(ids, tids = []) {
+  ids = [...ids];
+  tids = [...tids];
+  if (ids.length + tids.length > 1) return { kind: 'multi', ids, tids };
+  if (ids.length) return { kind: 'state', id: ids[0] };
+  if (tids.length) return { kind: 'transition', id: tids[0] };
+  return null;
 }
 
 function el(tag, attrs = {}, parent) {
@@ -192,7 +242,7 @@ function curveGeometry(a, b, curv, ls) {
   if (!curv) {
     const p1 = boundary(a, b.x, b.y), p2 = boundary(b, a.x, a.y);
     const c = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
-    geo = { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, lx: c.x, ly: c.y, pts: sampleQuad(p1, c, p2) };
+    geo = { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, lx: c.x, ly: c.y, pts: sampleQuad(p1, c, p2), curv: 0 };
   } else {
     const c = { x: (a.x + b.x) / 2 + nx * curv * 2, y: (a.y + b.y) / 2 + ny * curv * 2 };
     const p1 = boundary(a, c.x, c.y), p2 = boundary(b, c.x, c.y);
@@ -201,6 +251,7 @@ function curveGeometry(a, b, curv, ls) {
       lx: 0.25 * p1.x + 0.5 * c.x + 0.25 * p2.x,
       ly: 0.25 * p1.y + 0.5 * c.y + 0.25 * p2.y,
       pts: sampleQuad(p1, c, p2),
+      curv,
     };
   }
   // Beschriftung neben den Pfeil setzen: bei Bögen auf die Außenseite, bei Geraden oberhalb/rechts
@@ -228,6 +279,7 @@ function loopGeometry(a, theta, index, ls) {
     d: `M ${p1.x} ${p1.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${p2.x} ${p2.y}`,
     lx: apex.x + u.x * off, ly: apex.y + u.y * off,
     pts: sampleCubic(p1, c1, c2, p2),
+    theta,
   }, ls);
 }
 
@@ -358,6 +410,8 @@ function currentHighlight() {
 
 function render() {
   hl = currentHighlight();
+  selSet = exporting ? new Set() : selStateIds();
+  selTSet = exporting ? new Set() : selTransIds();
   world.textContent = '';
   const tLayer = el('g', {}, world);
   const lLayer = el('g', {}, world);   // Beschriftungen über allen Pfeilen
@@ -379,11 +433,19 @@ function render() {
       fill: 'none', 'marker-end': 'url(#arrowSel)', 'pointer-events': 'none',
     }, world);
   }
+  if (drag && drag.type === 'box') {
+    const b = boxRect(drag);
+    el('rect', {
+      x: b.x0, y: b.y0, width: b.x1 - b.x0, height: b.y1 - b.y0,
+      fill: C.sel, 'fill-opacity': 0.08, stroke: C.sel, 'stroke-width': 1 / view.k,
+      'stroke-dasharray': `${5 / view.k} ${4 / view.k}`, 'pointer-events': 'none',
+    }, world);
+  }
   applyView();
 }
 
 function drawTransition(layer, labelLayer, t, geo) {
-  const isSel = selected?.kind === 'transition' && selected.id === t.id;
+  const isSel = selTSet.has(t.id);
   const used = !isSel && hl?.used.has(t.id);
   const col = isSel ? C.sel : used ? C.ok : C.line;
   const g = el('g', { 'data-kind': 'transition', 'data-id': t.id, class: 'transition' }, layer);
@@ -393,8 +455,8 @@ function drawTransition(layer, labelLayer, t, geo) {
     'stroke-width': isSel ? 2.4 : used ? 2.8 : 1.6,
     'marker-end': isSel ? 'url(#arrowSel)' : used ? 'url(#arrowUsed)' : 'url(#arrow)',
   }, g);
-  if (isSel && !exporting) {
-    el('circle', { cx: geo.handle.x, cy: geo.handle.y, r: 5, fill: '#ffffff', stroke: C.sel, 'stroke-width': 2, class: 'bend-handle' }, g);
+  if (isSel && !exporting && selected?.kind === 'transition') {
+    el('circle', { cx: geo.handle.x, cy: geo.handle.y, r: 5, fill: C.bg, stroke: C.sel, 'stroke-width': 2, class: 'bend-handle' }, g);
   }
   const lg = el('g', { 'data-kind': 'transition', 'data-id': t.id, class: 'transition' }, labelLayer);
   const lines = (t.label || '').split('\n').map(l => l.trim()).filter(Boolean);
@@ -405,14 +467,14 @@ function drawTransition(layer, labelLayer, t, geo) {
       x: geo.lx, y: y0 + i * lh, 'text-anchor': 'middle', 'dominant-baseline': 'central',
       'font-family': FONT_FAMILY, 'font-size': 13,
       fill: isSel ? C.sel : used ? C.ok : C.text, 'font-weight': used ? 'bold' : 'normal',
-      stroke: '#ffffff', 'stroke-width': 4, 'stroke-linejoin': 'round', 'paint-order': 'stroke',
+      stroke: C.bg, 'stroke-width': 4, 'stroke-linejoin': 'round', 'paint-order': 'stroke',
     }, lg);
     tx.textContent = line;
   });
 }
 
 function drawNode(layer, s) {
-  const isSel = selected?.kind === 'state' && selected.id === s.id;
+  const isSel = selSet.has(s.id);
   const g = el('g', { 'data-kind': 'state', 'data-id': s.id, class: 'node' }, layer);
   const sz = nodeSize(s);
 
@@ -422,7 +484,7 @@ function drawNode(layer, s) {
   }
   if (s.type === 'final') {
     const col = isSel ? C.sel : C.pseudo;
-    el('circle', { cx: s.x, cy: s.y, r: sz.r, fill: '#ffffff', stroke: col, 'stroke-width': 2 }, g);
+    el('circle', { cx: s.x, cy: s.y, r: sz.r, fill: C.bg, stroke: col, 'stroke-width': 2 }, g);
     el('circle', { cx: s.x, cy: s.y, r: sz.r - 5, fill: col }, g);
     return;
   }
@@ -435,12 +497,15 @@ function drawNode(layer, s) {
       else if (hl.verdict === false) { fill = C.badFill; stroke = C.bad; }
       else { fill = C.active; stroke = C.activeStroke; }
     }
-    if (isSel) stroke = C.sel;
+    if (isSel) {
+      stroke = C.sel;
+      el('circle', { cx: s.x, cy: s.y, r: sz.r + 5, fill: C.sel, 'fill-opacity': 0.14, stroke: 'none' }, g);
+    }
     if (s.start) {
       const x2 = s.x - sz.r;
       el('line', { x1: x2 - 40, y1: s.y, x2, y2: s.y, stroke: C.line, 'stroke-width': 1.8, 'marker-end': 'url(#arrow)' }, g);
     }
-    el('circle', { cx: s.x, cy: s.y, r: sz.r, fill, stroke, 'stroke-width': isSel || act ? 2.6 : 1.8 }, g);
+    el('circle', { cx: s.x, cy: s.y, r: sz.r, fill, stroke, 'stroke-width': isSel || act ? 2.4 : 1.7, filter: 'url(#shadow)' }, g);
     if (s.accepting && KINDS[model.kind].acceptor) {
       el('circle', { cx: s.x, cy: s.y, r: sz.r - 5, fill: 'none', stroke, 'stroke-width': 1.6 }, g);
     }
@@ -453,9 +518,12 @@ function drawNode(layer, s) {
   }
 
   const x = s.x - sz.w / 2, y = s.y - sz.h / 2;
+  if (isSel) {
+    el('rect', { x: x - 5, y: y - 5, width: sz.w + 10, height: sz.h + 10, rx: 16, fill: C.sel, 'fill-opacity': 0.14 }, g);
+  }
   el('rect', {
     x, y, width: sz.w, height: sz.h, rx: 12,
-    fill: C.fill, stroke: isSel ? C.sel : C.stroke, 'stroke-width': isSel ? 2.6 : 1.6,
+    fill: C.fill, stroke: isSel ? C.sel : C.stroke, 'stroke-width': isSel ? 2.4 : 1.6, filter: 'url(#shadow)',
   }, g);
 
   const lines = activityLines(s);
@@ -1234,6 +1302,156 @@ function completeDfa() {
   status('Fangzustand ⊥ hinzugefügt – Rückgängig mit Strg+Z');
 }
 
+/** ε-Übergänge entfernen: δ'(q, a) = ⋃ δ(p, a) für p ∈ E(q); q ∈ F', wenn E(q) ∩ F ≠ ∅ */
+function eliminateEpsilon() {
+  const ctx = buildCtx();
+  if (ctx.errors.length) return status(ctx.errors[0].msg);
+  if (!ctx.rules.some(r => r.sym === EPS)) return status('Es gibt keine ε-Übergänge.');
+  const sts = realStates(), edges = [], acc = new Set();
+  for (const s of sts) {
+    const cl = closure(ctx, new Set([s.id]));
+    if ([...cl].some(id => ctx.acc.has(id))) acc.add(s.id);
+    for (const r of ctx.rules) if (r.sym !== EPS && cl.has(r.from)) edges.push({ from: s.id, to: r.to, sym: r.sym });
+  }
+  // Danach unerreichbare Zustände weglassen
+  const reach = new Set(ctx.starts), q = [...ctx.starts];
+  while (q.length) {
+    const id = q.pop();
+    for (const e of edges) if (e.from === id && !reach.has(e.to)) { reach.add(e.to); q.push(e.to); }
+  }
+  const states = sts.filter(s => reach.has(s.id)).map(s => ({ ...s, accepting: acc.has(s.id) }));
+  const transitions = groupEdges(edges.filter(e => reach.has(e.from)));
+  const removed = sts.length - states.length;
+  replaceModel({ ...model, kind: 'nfa', name: model.name + ' (ohne ε)', states, transitions },
+    'ε-Übergänge entfernt' + (removed ? `, ${removed} unerreichbare Zustände weggelassen` : ''));
+}
+
+/** Komplement bezüglich Σ: erst vollständiger DEA, dann Endzustände tauschen */
+function complementA() {
+  try {
+    const fa = faFromModel(model);
+    if (!fa.starts.length) throw new Error('Kein Startzustand festgelegt.');
+    const d = complementDfa(determinize(fa));
+    replaceModel(dfaToModel(d, 'Komplement von ' + model.name, { dropDead: true }),
+      `Komplement bezüglich Σ = ${setStr(d.sigma)}`);
+  } catch (e) { status(e.message); }
+}
+
+/* ---------------- Reguläre Ausdrücke ---------------- */
+
+function regexError(e) {
+  regexOut = { err: e.message };
+  openSections['Regulärer Ausdruck'] = true;
+  renderPanel();
+}
+
+function regexToNfa() {
+  try {
+    const fa = thompson(parseRegex(regexText, plusMode));
+    replaceModel(faToModel(fa, 'ε-NEA: ' + regexText.trim()), `Thompson-Konstruktion: ${fa.n} Zustände`);
+  } catch (e) { regexError(e); }
+}
+
+function regexToMinDfa() {
+  try {
+    const d = minimizeD(determinize(thompson(parseRegex(regexText, plusMode))));
+    const m = dfaToModel(d, 'DEA: ' + regexText.trim(), { dropDead: true, rename: true });
+    replaceModel(m, `Minimaler DEA: ${m.states.length} Zustände`);
+  } catch (e) { regexError(e); }
+}
+
+function automatonToRegex() {
+  try {
+    const fa = faFromModel(model);
+    if (!fa.starts.length) throw new Error('Kein Startzustand festgelegt.');
+    regexOut = { text: rxToString(faToRegex(fa), plusMode === 'union' ? '+' : '|') };
+  } catch (e) { regexOut = { err: e.message }; }
+  openSections['Regulärer Ausdruck'] = true;
+  renderPanel();
+}
+
+/* ---------------- Vergleichen & kombinieren (Automat B) ---------------- */
+
+function setCompareB(m, msg) {
+  compareB = normalizeModel(JSON.parse(JSON.stringify(m)));
+  cmpOut = null;
+  openSections['Vergleichen & kombinieren'] = true;
+  persist();
+  renderPanel();
+  status(msg);
+}
+
+function compareBFromFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.json,application/json';
+  inp.addEventListener('change', () => {
+    const f = inp.files[0];
+    if (!f) return;
+    f.text().then(txt => {
+      const m = JSON.parse(txt);
+      if (!Array.isArray(m.states) || !Array.isArray(m.transitions)) throw new Error('Ungültiges Format.');
+      if (m.kind !== 'dfa' && m.kind !== 'nfa') throw new Error('Die Datei enthält keinen DEA oder NEA.');
+      setCompareB({ ...m, name: m.name || f.name.replace(/\.json$/i, '') }, 'B geladen: ' + f.name);
+    }).catch(e => status('B konnte nicht geladen werden: ' + e.message));
+  });
+  inp.click();
+}
+
+function compareBFromRegex() {
+  try {
+    const fa = thompson(parseRegex(regexText, plusMode));
+    setCompareB(faToModel(fa, regexText.trim()), 'B = regulärer Ausdruck ' + regexText.trim());
+  } catch (e) { status('Ausdruck: ' + e.message); }
+}
+
+function swapAB() {
+  const b = compareB;
+  compareB = normalizeModel(JSON.parse(snapshot()));
+  replaceModel(b, 'A und B getauscht');
+  persist();
+}
+
+/** Beide Automaten als vollständige DEAs über dem gemeinsamen Alphabet */
+function bothDfas() {
+  const fa = faFromModel(model), fb = faFromModel(compareB);
+  if (!fa.starts.length) throw new Error('A hat keinen Startzustand.');
+  if (!fb.starts.length) throw new Error('B hat keinen Startzustand.');
+  const sigma = [...new Set([...fa.sigma, ...fb.sigma])];
+  return [determinize(fa, sigma), determinize(fb, sigma)];
+}
+
+function wordText(w) { return w.length ? joinSyms(w) : 'ε'; }
+
+function checkEquivalence() {
+  try {
+    const [A, B] = bothDfas();
+    const r = findWord(A, B, (x, y) => x !== y);
+    cmpOut = r
+      ? { ok: false, word: r.word, text: `Verschieden: „${wordText(r.word)}“ wird von ${r.accA ? 'A akzeptiert, von B nicht' : 'B akzeptiert, von A nicht'} (kürzestes Gegenbeispiel).` }
+      : { ok: true, text: 'A und B erkennen dieselbe Sprache.' };
+  } catch (e) { cmpOut = { err: e.message }; }
+  openSections['Vergleichen & kombinieren'] = true;
+  renderPanel();
+}
+
+/** Aus Teilmengen entstandene Namen ({q1,q2,…}) sind im Produkt unlesbar: dann minimieren und kurz benennen */
+function tidyDfa(d, prefix) {
+  if (!d.names.some(n => n.startsWith('{') || n === '∅')) return d;
+  const m = minimizeD(d);
+  return { ...m, names: m.names.map((_, i) => prefix + i) };
+}
+
+function productAB(op) {
+  try {
+    const [A0, B0] = bothDfas();
+    const A = tidyDfa(A0, 'q'), B = tidyDfa(B0, 'p');
+    const sign = { and: '∩', or: '∪', diff: '\\' }[op];
+    const m = dfaToModel(productDfa(A, B, op), `${model.name} ${sign} ${compareB.name}`, { dropDead: true });
+    replaceModel(m, `Produktautomat A ${sign} B: ${m.states.length} Zustände`);
+  } catch (e) { status(e.message); }
+}
+
 /* ---------------- Beispiele ---------------- */
 
 function exampleFor(kind) {
@@ -1352,6 +1570,8 @@ function updateKindUi() {
 
 function changed() {
   sim = null;
+  regexOut = null;
+  cmpOut = null;
   updateKindUi();
   render();
   renderPanel();
@@ -1368,7 +1588,11 @@ function pushUndo(snap = snapshot()) {
 
 function restore(json) {
   model = normalizeModel(JSON.parse(json));
-  if (selected && !(selected.kind === 'state' ? byId(selected.id)
+  if (selected?.kind === 'multi') {
+    selected = selectionOf(selected.ids.filter(byId),
+      (selected.tids || []).filter(id => model.transitions.some(t => t.id === id)));
+  }
+  else if (selected && !(selected.kind === 'state' ? byId(selected.id)
       : model.transitions.find(t => t.id === selected.id))) selected = null;
   nameInput.value = model.name;
   changed();
@@ -1392,7 +1616,9 @@ function updateButtons() {
 }
 
 function persist() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ model, view, word: simWord.value })); } catch { /* egal */ }
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ model, view, word: simWord.value, regex: regexText, plusMode, compareB }));
+  } catch { /* egal */ }
 }
 
 /* ---------------- Aktionen ---------------- */
@@ -1439,20 +1665,149 @@ function addTransition(from, to) {
 function deleteSelected() {
   if (!selected) return;
   pushUndo();
-  if (selected.kind === 'state') {
-    model.states = model.states.filter(s => s.id !== selected.id);
-    model.transitions = model.transitions.filter(t => t.from !== selected.id && t.to !== selected.id);
-  } else {
-    model.transitions = model.transitions.filter(t => t.id !== selected.id);
-  }
+  const ids = selStateIds(), tids = selTransIds();
+  model.states = model.states.filter(s => !ids.has(s.id));
+  model.transitions = model.transitions.filter(t => !tids.has(t.id) && !ids.has(t.from) && !ids.has(t.to));
   selected = null;
   changed();
 }
 
+/* ---------------- Aktionen für mehrere ausgewählte Elemente ---------------- */
+
+function selectedStates() { const ids = selStateIds(); return model.states.filter(s => ids.has(s.id)); }
+function selectedTransitions() { const ids = selTransIds(); return model.transitions.filter(t => ids.has(t.id)); }
+
+/** Zustände ausrichten: 'row' (gleiche Höhe), 'col' (gleiche Spalte), 'hdist' / 'vdist' (gleichmäßig verteilen) */
+function arrangeStates(how) {
+  const sts = selectedStates();
+  if (sts.length < 2) return;
+  pushUndo();
+  const avg = k => snapToGrid(sts.reduce((v, s) => v + s[k], 0) / sts.length);
+  if (how === 'row') { const y = avg('y'); sts.forEach(s => { s.y = y; }); }
+  if (how === 'col') { const x = avg('x'); sts.forEach(s => { s.x = x; }); }
+  if (how === 'hdist' || how === 'vdist') {
+    const k = how === 'hdist' ? 'x' : 'y';
+    const sorted = [...sts].sort((a, b) => a[k] - b[k]);
+    const lo = sorted[0][k], hi = sorted[sorted.length - 1][k];
+    sorted.forEach((s, i) => { s[k] = snapToGrid(lo + (hi - lo) * i / (sorted.length - 1)); });
+  }
+  changed();
+}
+
+function setAccepting(value) {
+  const sts = selectedStates().filter(s => s.type === 'state');
+  if (!sts.length) return;
+  pushUndo();
+  sts.forEach(s => { s.accepting = value; });
+  changed();
+  status(value ? `${sts.length} Endzustände gesetzt` : `${sts.length} Zustände sind keine Endzustände mehr`);
+}
+
+/** Alle Übergänge zwischen den ausgewählten Zuständen mit auswählen */
+function selectInnerTransitions() {
+  const ids = selStateIds(), tids = selTransIds();
+  for (const t of model.transitions) if (ids.has(t.from) && ids.has(t.to)) tids.add(t.id);
+  select(selectionOf(ids, tids));
+}
+
+function labelTransitions(label) {
+  const ts = selectedTransitions();
+  if (!ts.length) return;
+  pushUndo();
+  ts.forEach(t => { t.label = label; });
+  changed();
+  status(`Beschriftung für ${ts.length} Übergänge gesetzt`);
+}
+
+function resetBends() {
+  const ts = selectedTransitions().filter(t => t.bend != null || t.angle != null);
+  if (!ts.length) return status('Alle ausgewählten Pfeile sind schon automatisch geformt.');
+  pushUndo();
+  ts.forEach(t => { delete t.bend; delete t.angle; });
+  changed();
+}
+
+/** Auswahl mit den Pfeiltasten verschieben */
+function nudgeSelection(dx, dy) {
+  const sts = selectedStates();
+  if (!sts.length) return false;
+  pushUndo();
+  sts.forEach(s => { s.x += dx; s.y += dy; });
+  render();
+  persist();
+  return true;
+}
+
 function select(h) {
-  const same = (h?.kind === selected?.kind) && (h?.id === selected?.id);
+  const same = JSON.stringify(h ?? null) === JSON.stringify(selected ?? null);
   selected = h;
   if (!same) { render(); renderPanel(); }
+}
+
+function selectAll() {
+  select(selectionOf(model.states.map(s => s.id), model.transitions.map(t => t.id)));
+}
+
+/* ---------------- Kopieren / Einfügen ---------------- */
+
+function copySelection(cut = false) {
+  const ids = selStateIds();
+  if (!ids.size) { status('Zuerst Zustände auswählen.'); return false; }
+  const states = model.states.filter(s => ids.has(s.id)).map(s => ({ ...s }));
+  const transitions = model.transitions.filter(t => ids.has(t.from) && ids.has(t.to)).map(t => ({ ...t }));
+  clip = { states, transitions };
+  pasteCount = 0;
+  try { localStorage.setItem(CLIP_KEY, JSON.stringify(clip)); } catch { /* egal */ }
+  const n = states.length === 1 ? '1 Zustand' : `${states.length} Zustände`;
+  if (cut) { deleteSelected(); status(n + ' ausgeschnitten'); } else status(n + ' kopiert');
+  return true;
+}
+
+function clipboardData() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CLIP_KEY));
+    if (c?.states?.length) return c;
+  } catch { /* egal */ }
+  return clip;
+}
+
+function pasteClip() {
+  const c = clipboardData();
+  if (!c?.states?.length) return status('Die Zwischenablage ist leer.');
+  pushUndo();
+  pasteCount++;
+  const off = 40 * pasteCount, auto = isAuto(), map = new Map(), added = [];
+  const names = new Set(model.states.map(s => s.name));
+  const hasStart = realStates().some(s => s.start);
+  const uniqueName = base => {
+    if (auto) { let i = 0; while (names.has('q' + i)) i++; return 'q' + i; }
+    let name = base + ' (Kopie)', i = 2;
+    while (names.has(name)) name = `${base} (Kopie ${i++})`;
+    return name;
+  };
+  for (const s of c.states) {
+    if (auto && s.type !== 'state') continue;          // UML-Pseudozustände passen nicht in Automaten
+    const n = { ...s, id: uid('s'), x: s.x + off, y: s.y + off };
+    if (n.type === 'state' && names.has(n.name)) n.name = uniqueName(n.name);
+    names.add(n.name);
+    if (auto) {
+      if (n.start && hasStart && model.kind !== 'nfa') n.start = false;
+      n.accepting = !!n.accepting;
+    } else { delete n.start; delete n.accepting; }
+    map.set(s.id, n.id);
+    model.states.push(n);
+    added.push(n.id);
+  }
+  for (const t of c.transitions) {
+    if (map.has(t.from) && map.has(t.to)) model.transitions.push({ ...t, id: uid('t'), from: map.get(t.from), to: map.get(t.to) });
+  }
+  selected = selectionOf(added);
+  changed();
+  status(`${added.length} eingefügt`);
+}
+
+function duplicateSelection() {
+  if (copySelection()) pasteClip();
 }
 
 function setMode(m) {
@@ -1581,15 +1936,21 @@ function helpHtml(auto) {
     <li><b>Doppelklick</b> auf freie Fläche: neuer Zustand</li>
     <li><kbd>Shift</kbd> + Ziehen von einem Zustand: Übergang</li>
     <li><b>Pfeil ziehen</b>: Pfeil biegen / Schleife drehen</li>
-    <li>Ziehen auf freier Fläche: Ansicht verschieben</li>
-    <li><b>Mausrad</b>: Zoomen</li>
     <li><b>Doppelklick</b> auf Element: bearbeiten</li>
-    <li><kbd>Entf</kbd>: Auswahl löschen</li>
+    <li><b>Ziehen auf freier Fläche</b>: mehrere Elemente mit einem Rahmen markieren</li>
+    <li><kbd>Strg</kbd>+Klick: Zustand oder Pfeil zur Auswahl hinzufügen / entfernen</li>
+    <li><kbd>Strg</kbd>+<kbd>A</kbd>: alles markieren, <kbd>Esc</kbd>: nichts markieren</li>
+    <li>Markiertes ziehen oder <kbd>←</kbd><kbd>↑</kbd><kbd>→</kbd><kbd>↓</kbd>: verschieben (<kbd>Shift</kbd>: große Schritte)</li>
+    <li><kbd>Strg</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>D</kbd>: Kopieren, Ausschneiden, Einfügen, Duplizieren</li>
+    <li><kbd>Entf</kbd>: Markiertes löschen</li>
+    <li><b>Ansicht verschieben</b>: <kbd>Leertaste</kbd> + Ziehen, rechte oder mittlere Maustaste</li>
+    <li><b>Mausrad</b>: Zoomen</li>
     <li><kbd>Strg</kbd>+<kbd>Z</kbd> / <kbd>Strg</kbd>+<kbd>Y</kbd>: Rückgängig / Wiederholen</li>
+    <li>Touch: wischen verschiebt, zwei Finger zoomen, doppelt tippen legt an / bearbeitet, <b>gedrückt halten und ziehen</b> markiert mehrere</li>
     ${auto
       ? `<li><kbd>V</kbd> <kbd>Z</kbd> <kbd>T</kbd>: Werkzeuge, <kbd>F</kbd>: Einpassen</li>
          <li><kbd>S</kbd> / <kbd>E</kbd>: Start- / Endzustand für Auswahl umschalten</li>
-         <li><kbd>←</kbd> <kbd>→</kbd>: Simulationsschritt</li>`
+         <li><kbd>←</kbd> <kbd>→</kbd> ohne Auswahl: Simulationsschritt</li>`
       : `<li><kbd>V</kbd> <kbd>Z</kbd> <kbd>S</kbd> <kbd>E</kbd> <kbd>T</kbd>: Werkzeuge, <kbd>F</kbd>: Einpassen</li>`}
   </ul>
   <div class="info">Das Diagramm wird automatisch im Browser gespeichert.
@@ -1604,10 +1965,13 @@ function renderPanel() {
       <div class="info">${model.states.length} Knoten · ${model.transitions.length} Übergänge</div>
       ${helpHtml(false)}
       <div class="info">Tipp: Oben links lässt sich der Diagrammtyp auf einen Automaten
-      (DEA, NEA, Kellerautomat, Turingmaschine, Mealy, Moore) umstellen.</div>`;
+      (DEA, NEA, Kellerautomat, Turingmaschine, Mealy, Moore) umstellen.
+      Beim NEA/DEA gibt es dann auch reguläre Ausdrücke, Äquivalenztest und Produktautomaten.</div>`;
+    if (clipboardData()?.states?.length) panel.appendChild(buttonRow([['Einfügen', pasteClip, '', 'Zwischenablage einfügen (Strg+V)']]));
     return;
   }
 
+  if (selected.kind === 'multi') return renderMultiPanel();
   if (selected.kind === 'state') return renderStatePanel(byId(selected.id));
   renderTransitionPanel(model.transitions.find(x => x.id === selected.id));
 }
@@ -1654,7 +2018,72 @@ function renderStatePanel(s) {
   const ins = model.transitions.filter(t => t.to === s.id).length;
   const outs = model.transitions.filter(t => t.from === s.id).length;
   panel.appendChild(info(`${ins} eingehende · ${outs} ausgehende Übergänge`));
-  panel.appendChild(buttonRow([['Löschen', deleteSelected, 'danger']]));
+  panel.appendChild(buttonRow([
+    ['Kopieren', () => copySelection(), '', 'Strg+C'],
+    ['Duplizieren', duplicateSelection, '', 'Strg+D'],
+    ['Löschen', deleteSelected, 'danger'],
+  ]));
+}
+
+function renderMultiPanel() {
+  const sts = selectedStates(), ts = selectedTransitions();
+  const ids = new Set(sts.map(s => s.id));
+  const parts = [];
+  if (sts.length) parts.push(sts.length === 1 ? '1 Zustand' : `${sts.length} Zustände`);
+  if (ts.length) parts.push(ts.length === 1 ? '1 Übergang' : `${ts.length} Übergänge`);
+  const h = document.createElement('h3');
+  h.textContent = parts.join(' + ') + ' ausgewählt';
+  panel.appendChild(h);
+  panel.appendChild(info('Ziehen auf freier Fläche: neuer Rahmen. Strg+Klick: einzelne Elemente dazu oder weg. ' +
+    'Einen markierten Zustand ziehen oder die Pfeiltasten benutzen: alles verschieben.'));
+
+  panel.appendChild(buttonRow([
+    ['Kopieren', () => copySelection(), '', 'Strg+C'],
+    ['Duplizieren', duplicateSelection, '', 'Strg+D'],
+    ['Löschen', deleteSelected, 'danger', 'Entf'],
+  ]));
+
+  if (sts.length >= 2) {
+    const sec = section('Anordnen');
+    sec.appendChild(buttonRow([
+      ['⇹ Auf eine Linie', () => arrangeStates('row'), '', 'Gleiche Höhe (waagrecht ausrichten)'],
+      ['⇳ Untereinander', () => arrangeStates('col'), '', 'Gleiche Spalte (senkrecht ausrichten)'],
+    ]));
+    if (sts.length >= 3) {
+      sec.appendChild(buttonRow([
+        ['↔ Gleichmäßig verteilen', () => arrangeStates('hdist'), '', 'Waagrecht gleiche Abstände'],
+        ['↕ Gleichmäßig verteilen', () => arrangeStates('vdist'), '', 'Senkrecht gleiche Abstände'],
+      ]));
+    }
+  }
+
+  if (sts.length && isAuto() && KINDS[model.kind].acceptor) {
+    const sec = section('Zustände');
+    sec.appendChild(buttonRow([
+      ['Alle zu Endzuständen', () => setAccepting(true)],
+      ['Keine Endzustände', () => setAccepting(false)],
+    ]));
+  }
+
+  const inner = model.transitions.filter(t => ids.has(t.from) && ids.has(t.to) && !selTSet.has(t.id)).length;
+  if (ts.length || inner) {
+    const sec = section('Übergänge');
+    if (inner) {
+      sec.appendChild(buttonRow([[`+ ${inner} Übergänge dazwischen mit auswählen`, selectInnerTransitions]]));
+    }
+    if (ts.length) {
+      const common = ts.every(t => t.label === ts[0].label) ? ts[0].label : '';
+      const inp = document.createElement(isAuto() ? 'textarea' : 'input');
+      inp.value = common;
+      inp.placeholder = ts.every(t => t.label === ts[0].label) ? (isAuto() ? LABEL_HELP[model.kind].ph : 'ereignis [bedingung] / aktion') : 'verschiedene Beschriftungen';
+      if (isAuto()) { inp.className = 'mono'; inp.rows = 2; inp.spellcheck = false; }
+      sec.appendChild(field(`Beschriftung für alle ${ts.length} Übergänge`, inp));
+      sec.appendChild(buttonRow([
+        ['Beschriftung übernehmen', () => labelTransitions(inp.value)],
+        ['Form automatisch', resetBends, '', 'Manuell gebogene Pfeile wieder automatisch formen'],
+      ]));
+    }
+  }
 }
 
 function renderTransitionPanel(t) {
@@ -1750,12 +2179,20 @@ function renderAutoOverview() {
   const tools = section('Werkzeuge');
   const btns = [];
   if (k === 'nfa' || k === 'dfa') btns.push(['→ DEA (Potenzmengenkonstruktion)', powersetConstruction, '', 'NEA in äquivalenten DEA umwandeln']);
+  if (k === 'nfa') btns.push(['ε-Übergänge entfernen', eliminateEpsilon, '', 'Äquivalenten NEA ohne ε-Übergänge erzeugen']);
   if (k === 'dfa') {
     btns.push(['DEA minimieren', minimizeDfa, '', 'Äquivalente Zustände zusammenfassen, unerreichbare entfernen']);
     btns.push(['Vervollständigen (Fangzustand)', completeDfa, '', 'Fehlende Übergänge in einen Fangzustand ⊥ führen']);
   }
+  if (k === 'nfa' || k === 'dfa') btns.push(['Komplement', complementA, '', 'Automat für Σ* ohne L (als DEA)']);
   btns.push(['Beispiel laden', loadExample, '', 'Beispielautomat für diesen Typ laden']);
+  if (clipboardData()?.states?.length) btns.push(['Einfügen', pasteClip, '', 'Zwischenablage einfügen (Strg+V)']);
   tools.appendChild(buttonRow(btns));
+
+  if (k === 'nfa' || k === 'dfa') {
+    renderRegexSection();
+    renderCompareSection();
+  }
 
   // Mehrfachtest
   const batch = section(KINDS[k].acceptor ? 'Wörter testen' : 'Ausgaben berechnen', false);
@@ -1780,6 +2217,96 @@ function renderAutoOverview() {
   const hd = document.createElement('div');
   hd.innerHTML = helpHtml(true);
   help.appendChild(hd);
+}
+
+function resultBox(out, extraButtons = []) {
+  const d = document.createElement('div');
+  if (!out) return d;
+  d.className = 'result ' + (out.err ? 'bad' : out.ok === false ? 'bad' : out.ok === true ? 'ok' : '');
+  if (out.err) d.textContent = '⚠ ' + out.err;
+  else if (out.text != null && out.ok === undefined) {
+    const code = document.createElement('code');
+    code.className = 'mono';
+    code.textContent = out.text;
+    d.appendChild(code);
+  } else d.textContent = (out.ok ? '✔ ' : '✘ ') + out.text;
+  if (extraButtons.length) d.appendChild(buttonRow(extraButtons));
+  return d;
+}
+
+function renderRegexSection() {
+  const sec = section('Regulärer Ausdruck', false);
+  const inp = document.createElement('input');
+  inp.className = 'mono';
+  inp.value = regexText;
+  inp.spellcheck = false;
+  inp.autocomplete = 'off';
+  const setPh = () => { inp.placeholder = plusMode === 'union' ? 'z. B. (a+b)*abb' : 'z. B. (a|b)*abb'; };
+  setPh();
+  inp.addEventListener('input', () => { regexText = inp.value; persist(); });
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); regexToNfa(); } });
+  sec.appendChild(field('Ausdruck', inp));
+
+  const syms = ['ε', '∅', '|', '*'].map(sym => [sym, () => {
+    inp.focus();
+    inp.setRangeText(sym, inp.selectionStart, inp.selectionEnd, 'end');
+    inp.dispatchEvent(new Event('input'));
+  }, 'sym', `„${sym}“ einfügen`]);
+  const symRow = buttonRow(syms);
+  symRow.querySelectorAll('button').forEach(b => b.addEventListener('mousedown', e => e.preventDefault()));
+  sec.appendChild(symRow);
+
+  const sel = document.createElement('select');
+  for (const [v, t] of [['union', 'Vereinigung (a+b = a oder b)'], ['plus', 'eins oder mehr (a+ = aa*)']]) {
+    const o = document.createElement('option');
+    o.value = v; o.textContent = t;
+    sel.appendChild(o);
+  }
+  sel.value = plusMode;
+  sel.addEventListener('change', () => { plusMode = sel.value; setPh(); regexOut = null; persist(); renderPanel(); });
+  sec.appendChild(field('„+“ bedeutet', sel));
+  sec.appendChild(info('Operatoren: | (Vereinigung), * (Stern), ? (optional), Klammern. ε = leeres Wort, ∅ = leere Menge, \\ maskiert ein Sonderzeichen. Jedes andere Zeichen ist ein Symbol.'));
+
+  sec.appendChild(buttonRow([
+    ['→ ε-NEA (Thompson)', regexToNfa, '', 'Thompson-Konstruktion (Enter)'],
+    ['→ minimaler DEA', regexToMinDfa, '', 'Thompson, Potenzmenge und Minimierung in einem Schritt'],
+    ['Automat → Ausdruck', automatonToRegex, '', 'Regulären Ausdruck durch Zustandselimination bestimmen'],
+  ]));
+
+  const extra = regexOut?.text != null ? [
+    ['Kopieren', () => copyText(regexOut.text)],
+    ['Ins Feld übernehmen', () => { regexText = regexOut.text; persist(); renderPanel(); }],
+  ] : [];
+  sec.appendChild(resultBox(regexOut, extra));
+}
+
+function renderCompareSection() {
+  const sec = section('Vergleichen & kombinieren', false);
+  const nB = compareB ? compareB.states.filter(s => s.type === 'state').length : 0;
+  sec.appendChild(info(compareB
+    ? `A = aktueller Automat · B = „${compareB.name}“ (${KINDS[compareB.kind].short}, ${nB} Zustände)`
+    : 'A ist der aktuelle Automat. Lege zuerst einen zweiten Automaten B fest.'));
+  sec.appendChild(buttonRow([
+    ['Aktuellen als B merken', () => setCompareB(JSON.parse(snapshot()), 'Aktueller Automat als B gemerkt')],
+    ['B aus Datei…', compareBFromFile],
+    ['B aus Ausdruck', compareBFromRegex, '', 'B = Thompson-NEA des Ausdrucks im Abschnitt „Regulärer Ausdruck“'],
+  ]));
+  const ops = buttonRow([
+    ['A ≡ B ?', checkEquivalence, '', 'Erkennen A und B dieselbe Sprache?'],
+    ['A ∩ B', () => productAB('and'), '', 'Produktautomat für den Schnitt'],
+    ['A ∪ B', () => productAB('or'), '', 'Produktautomat für die Vereinigung'],
+    ['A \\ B', () => productAB('diff'), '', 'Produktautomat für die Differenz'],
+    ['A ⇄ B', swapAB, '', 'B laden und den aktuellen Automaten als B merken'],
+  ]);
+  ops.querySelectorAll('button').forEach(b => { b.disabled = !compareB; });
+  sec.appendChild(ops);
+  const extra = cmpOut?.word ? [['Gegenbeispiel simulieren', () => {
+    simWord.value = cmpOut.word.some(x => x.length > 1) ? cmpOut.word.join(' ') : cmpOut.word.join('');
+    persist();
+    simReset();
+    simRunAll();
+  }]] : [];
+  sec.appendChild(resultBox(cmpOut, extra));
 }
 
 function runBatch(text) {
@@ -1811,29 +2338,91 @@ function hitAt(clientX, clientY) {
   return g ? { kind: g.dataset.kind, id: g.dataset.id } : null;
 }
 
+function boxRect(d) {
+  return {
+    x0: Math.min(d.p0.x, d.cur.x), x1: Math.max(d.p0.x, d.cur.x),
+    y0: Math.min(d.p0.y, d.cur.y), y1: Math.max(d.p0.y, d.cur.y),
+  };
+}
+
+const pointers = new Map();     // aktive Finger / Zeiger für Zwei-Finger-Zoom
+let lastTap = null, lastTouchTime = 0;
+
+function startPinch() {
+  if (drag?.hold) clearTimeout(drag.hold);
+  if ((drag?.type === 'move' || drag?.type === 'bend') && drag.moved) pushUndo(drag.snap);
+  const [p1, p2] = [...pointers.values()];
+  const r = svg.getBoundingClientRect();
+  drag = {
+    type: 'pinch', d0: Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1, k0: view.k, vx: view.x, vy: view.y,
+    mx: (p1.x + p2.x) / 2 - r.left, my: (p1.y + p2.y) / 2 - r.top,
+  };
+  svg.classList.remove('panning');
+  render();
+}
+
+/** Doppelklick bzw. Doppeltippen: neuer Zustand auf freier Fläche, sonst Element bearbeiten */
+function onDoubleActivate(e) {
+  const h = hitAt(e.clientX, e.clientY);
+  if (!h) addNode('state', toWorld(e));
+  else select(h);
+  setTimeout(focusPrimaryField, 0);
+}
+
 svg.addEventListener('pointerdown', e => {
-  if (e.button !== 0 && e.button !== 1) return;
+  if (e.pointerType === 'touch') lastTouchTime = Date.now();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  try { svg.setPointerCapture(e.pointerId); } catch { /* Zeiger schon weg – egal */ }
+  if (pointers.size === 2) { startPinch(); return; }
+  if (pointers.size > 2) return;
+  if (e.button > 2) return;
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   const p = toWorld(e);
   const h = hitAt(e.clientX, e.clientY);
-  svg.setPointerCapture(e.pointerId);
+
+  if (e.pointerType === 'touch') {
+    const now = Date.now();
+    if (lastTap && now - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+      lastTap = null;
+      onDoubleActivate(e);
+      return;
+    }
+    lastTap = { t: now, x: e.clientX, y: e.clientY };
+  }
 
   const startPan = () => {
     drag = { type: 'pan', sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
     svg.classList.add('panning');
   };
 
-  if (e.button === 1) { e.preventDefault(); return startPan(); }
+  // Ansicht verschieben: mittlere oder rechte Maustaste, oder Leertaste gedrückt halten
+  if (e.button === 1 || e.button === 2 || spaceDown) { e.preventDefault(); return startPan(); }
+  const ctrl = e.ctrlKey || e.metaKey;
+
+  if (h && ctrl && mode !== 'transition') {         // Strg+Klick: Element zur Auswahl hinzufügen / entfernen
+    const ids = selStateIds(), tids = selTransIds();
+    const set = h.kind === 'state' ? ids : tids;
+    if (set.has(h.id)) set.delete(h.id); else set.add(h.id);
+    select(selectionOf(ids, tids));
+    return;
+  }
 
   if (h?.kind === 'state') {
-    select(h);
     if (mode === 'transition' || e.shiftKey) {
+      select(h);
       drag = { type: 'link', from: h.id, cur: p };
       render();
-    } else {
-      const s = byId(h.id);
-      drag = { type: 'move', id: h.id, ox: p.x - s.x, oy: p.y - s.y, snap: snapshot(), moved: false };
+      return;
     }
+    const group = selStateIds();
+    const inGroup = group.size > 1 && group.has(h.id);
+    if (!inGroup) select(h);
+    const ids = inGroup ? [...group] : [h.id];
+    const s = byId(h.id);
+    drag = {
+      type: 'move', id: h.id, ids, orig: new Map(ids.map(id => [id, { x: byId(id).x, y: byId(id).y }])),
+      ox: p.x - s.x, oy: p.y - s.y, snap: snapshot(), moved: false, collapse: inGroup ? h : null,
+    };
     return;
   }
   if (h?.kind === 'transition') {
@@ -1848,21 +2437,64 @@ svg.addEventListener('pointerdown', e => {
     setTimeout(focusPrimaryField, 0);   // nach dem mousedown, sonst geht der Fokus verloren
     return;
   }
-  select(null);
+  const addTo = ctrl || e.shiftKey;      // Strg/Shift: Rahmen fügt zur bestehenden Auswahl hinzu
+  const box = () => ({
+    type: 'box', p0: p, cur: p,
+    add: addTo ? selStateIds() : new Set(), addT: addTo ? selTransIds() : new Set(),
+  });
+  if (e.pointerType !== 'touch') {       // Maus/Stift: Ziehen auf freier Fläche = Auswahlrahmen
+    drag = box();
+    return;
+  }
+  // Finger: Wischen verschiebt die Ansicht; kurz gedrückt halten startet den Auswahlrahmen
   startPan();
+  drag.hold = setTimeout(() => {
+    if (drag?.type !== 'pan') return;
+    view.x = drag.vx; view.y = drag.vy;
+    applyView();
+    svg.classList.remove('panning');
+    drag = box();
+    render();
+    if (navigator.vibrate) try { navigator.vibrate(15); } catch { /* egal */ }
+    status('Auswahlrahmen: jetzt mit dem Finger ziehen');
+  }, 450);
 });
 
+svg.addEventListener('contextmenu', e => e.preventDefault());   // rechte Maustaste verschiebt die Ansicht
+
 svg.addEventListener('pointermove', e => {
+  if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (!drag) return;
-  if (drag.type === 'pan') {
+  if (drag.type === 'pinch') {
+    if (pointers.size < 2) return;
+    const [p1, p2] = [...pointers.values()];
+    const r = svg.getBoundingClientRect();
+    const k = Math.min(4, Math.max(0.2, drag.k0 * Math.hypot(p2.x - p1.x, p2.y - p1.y) / drag.d0));
+    const mx = (p1.x + p2.x) / 2 - r.left, my = (p1.y + p2.y) / 2 - r.top;
+    const wx = (drag.mx - drag.vx) / drag.k0, wy = (drag.my - drag.vy) / drag.k0;
+    view = { k, x: mx - wx * k, y: my - wy * k };
+    applyView();
+  } else if (drag.type === 'box') {
+    drag.cur = toWorld(e);
+    render();
+  } else if (drag.type === 'pan') {
+    if (drag.hold && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 8) { clearTimeout(drag.hold); drag.hold = null; }
     view.x = drag.vx + e.clientX - drag.sx;
     view.y = drag.vy + e.clientY - drag.sy;
     applyView();
   } else if (drag.type === 'move') {
-    const p = toWorld(e), s = byId(drag.id);
+    const p = toWorld(e), s = byId(drag.id), o = drag.orig.get(drag.id);
     const nx = e.altKey ? p.x - drag.ox : snapToGrid(p.x - drag.ox);
     const ny = e.altKey ? p.y - drag.oy : snapToGrid(p.y - drag.oy);
-    if (nx !== s.x || ny !== s.y) { s.x = nx; s.y = ny; drag.moved = true; render(); }
+    if (nx !== s.x || ny !== s.y) {
+      const dx = nx - o.x, dy = ny - o.y;
+      for (const id of drag.ids) {
+        const st = byId(id), so = drag.orig.get(id);
+        st.x = so.x + dx; st.y = so.y + dy;
+      }
+      drag.moved = true;
+      render();
+    }
   } else if (drag.type === 'link') {
     drag.cur = toWorld(e);
     render();
@@ -1900,29 +2532,52 @@ function resetBend(t) {
   changed();
 }
 
-svg.addEventListener('pointerup', e => {
+function endPointer(e) {
+  pointers.delete(e.pointerId);
   if (!drag) return;
+  if (drag.type === 'pinch') {
+    if (!pointers.size) { drag = null; persist(); }
+    return;
+  }
   const d = drag;
   drag = null;
   svg.classList.remove('panning');
-  if (d.type === 'move' && d.moved) { pushUndo(d.snap); persist(); }
-  if (d.type === 'pan') persist();
+  if (d.type === 'move') {
+    if (d.moved) { pushUndo(d.snap); persist(); }
+    else if (d.collapse) select(d.collapse);      // Klick ohne Ziehen in einer Gruppe: nur diesen Zustand
+  }
+  if (d.type === 'pan') {
+    if (d.hold) clearTimeout(d.hold);
+    const tap = Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 6;
+    if (tap && e.pointerType === 'touch') select(null);   // Tippen auf freie Fläche hebt die Auswahl auf
+    persist();
+  }
   if (d.type === 'bend' && d.moved) { pushUndo(d.snap); persist(); renderPanel(); }
+  if (d.type === 'box') {
+    const b = boxRect(d), ids = new Set(d.add), tids = new Set(d.addT);
+    const inside = s => s.x >= b.x0 && s.x <= b.x1 && s.y >= b.y0 && s.y <= b.y1;
+    const hit = new Set(model.states.filter(inside).map(s => s.id));
+    hit.forEach(id => ids.add(id));
+    // Übergänge, deren beide Enden im Rahmen liegen, gehören mit dazu
+    for (const t of model.transitions) if (hit.has(t.from) && hit.has(t.to)) tids.add(t.id);
+    selected = selectionOf(ids, tids);
+    render();                                      // entfernt auch den Auswahlrahmen
+    renderPanel();
+    if (hit.size > 1) status(`${hit.size} Zustände markiert – ziehen, kopieren, ausrichten oder löschen`);
+  }
   if (d.type === 'link') {
     render();
+    if (e.type !== 'pointerup') return;
     const h = hitAt(e.clientX, e.clientY);
     if (h?.kind === 'state') addTransition(d.from, h.id);
   }
-});
+}
+svg.addEventListener('pointerup', endPointer);
+svg.addEventListener('pointercancel', endPointer);
 
 svg.addEventListener('dblclick', e => {
-  const h = hitAt(e.clientX, e.clientY);
-  if (!h) {
-    addNode('state', toWorld(e));
-  } else {
-    select(h);
-  }
-  focusPrimaryField();
+  if (Date.now() - lastTouchTime < 800) return;    // auf Touchgeräten schon über Doppeltippen erledigt
+  onDoubleActivate(e);
 });
 
 svg.addEventListener('wheel', e => {
@@ -1942,6 +2597,7 @@ document.addEventListener('keydown', e => {
   const ctrl = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
 
+  if (dlg.open) return;                           // Dialog offen: keine Tastenkürzel (Esc schließt ihn)
   if (ctrl && key === 's') { e.preventDefault(); saveJson(); return; }
   if (inField) {
     if (e.key === 'Escape' || (e.key === 'Enter' && e.target.tagName === 'INPUT')) e.target.blur();
@@ -1949,10 +2605,28 @@ document.addEventListener('keydown', e => {
   }
   if (ctrl && key === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (ctrl && key === 'y') { e.preventDefault(); redo(); return; }
+  if (ctrl && key === 'c') { e.preventDefault(); copySelection(); return; }
+  if (ctrl && key === 'x') { e.preventDefault(); copySelection(true); return; }
+  if (ctrl && key === 'v') { e.preventDefault(); pasteClip(); return; }
+  if (ctrl && key === 'd') { e.preventDefault(); duplicateSelection(); return; }
+  if (ctrl && key === 'a') { e.preventDefault(); selectAll(); return; }
   if (ctrl) return;
 
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelected(); return; }
   if (e.key === 'Escape') { setMode('select'); select(null); return; }
+  if (e.key === ' ') {                            // Leertaste halten: Ziehen verschiebt die Ansicht
+    e.preventDefault();
+    if (!spaceDown) { spaceDown = true; svg.classList.add('space'); }
+    return;
+  }
+  // Pfeiltasten verschieben markierte Zustände (Shift: große Schritte); ohne Auswahl: Simulation
+  const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (arrows[e.key] && selStateIds().size) {
+    e.preventDefault();
+    const step = e.shiftKey ? 5 * GRID : e.altKey ? 1 : GRID;
+    nudgeSelection(arrows[e.key][0] * step, arrows[e.key][1] * step);
+    return;
+  }
   if (isAuto()) {
     if (e.key === 'ArrowRight') { e.preventDefault(); simStep(); return; }
     if (e.key === 'ArrowLeft') { e.preventDefault(); simBack(); return; }
@@ -1963,6 +2637,11 @@ document.addEventListener('keydown', e => {
   if (modes[key]) setMode(modes[key]);
   if (key === 'f') fit();
 });
+
+document.addEventListener('keyup', e => {
+  if (e.key === ' ') { spaceDown = false; svg.classList.remove('space'); }
+});
+window.addEventListener('blur', () => { spaceDown = false; svg.classList.remove('space'); });
 
 /* ---------------- Datei: Speichern / Öffnen / Export ---------------- */
 
@@ -2007,9 +2686,11 @@ function openJson(file) {
 
 function buildExportSvg() {
   if (!model.states.length) { alert('Das Diagramm ist leer.'); return null; }
-  const prev = selected;
+  const prev = selected, prevC = C;
   selected = null;
   exporting = true;
+  C = PALETTES.light;                    // Export immer im hellen Design (für Dokumente)
+  setSvgPalette(C);
   render();
   const bb = world.getBBox();
   const pad = 30;
@@ -2031,9 +2712,186 @@ function buildExportSvg() {
 
   selected = prev;
   exporting = false;
+  C = prevC;
+  setSvgPalette(C);
   render();
   return { text: new XMLSerializer().serializeToString(root), w, h };
 }
+
+/* ---------------- Dialoge: TikZ, Teilen ---------------- */
+
+function openDialog(title, build) {
+  document.getElementById('dlgTitle').textContent = title;
+  const body = document.getElementById('dlgBody');
+  body.innerHTML = '';
+  build(body);
+  if (!dlg.open) dlg.showModal();
+}
+document.getElementById('dlgClose').addEventListener('click', () => dlg.close());
+dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });   // Klick auf den Hintergrund
+
+function copyText(text, ta) {
+  const fallback = () => {
+    const t = ta || Object.assign(document.createElement('textarea'), { value: text });
+    if (!ta) document.body.appendChild(t);
+    t.select();
+    const ok = document.execCommand('copy');
+    if (!ta) t.remove();
+    status(ok ? 'In die Zwischenablage kopiert' : 'Kopieren nicht möglich – bitte markieren und Strg+C drücken');
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => status('In die Zwischenablage kopiert'), fallback);
+  } else fallback();
+}
+
+function codeArea(value, rows) {
+  const ta = document.createElement('textarea');
+  ta.className = 'mono';
+  ta.readOnly = true;
+  ta.rows = rows;
+  ta.spellcheck = false;
+  ta.value = value;
+  ta.addEventListener('focus', () => ta.select());
+  return ta;
+}
+
+function openTikz() {
+  if (!model.states.length) return status('Das Diagramm ist leer.');
+  let standalone = true;
+  openDialog('LaTeX / TikZ', body => {
+    const ta = codeArea('', 16);
+    const update = () => { ta.value = tikzCode(standalone); };
+    const chk = document.createElement('label');
+    chk.className = 'check';
+    const c = document.createElement('input');
+    c.type = 'checkbox';
+    c.checked = standalone;
+    c.addEventListener('change', () => { standalone = c.checked; update(); });
+    chk.append(c, ' Vollständiges Dokument (standalone, direkt kompilierbar)');
+    body.appendChild(chk);
+    body.appendChild(ta);
+    body.appendChild(info('Benötigt die TikZ-Bibliotheken automata, arrows.meta und shapes.multipart. ' +
+      'Positionen und Pfeilbögen werden aus der Zeichnung übernommen (60 px = 1 cm).'));
+    body.appendChild(buttonRow([
+      ['Kopieren', () => copyText(ta.value, ta)],
+      ['Als .tex speichern', () => download(new Blob([ta.value], { type: 'text/x-tex' }), fileBaseName() + '.tex')],
+    ]));
+    update();
+  });
+}
+
+/* Teilen: Diagramm komprimiert im Link (#d=…) */
+
+function b64url(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function unb64url(str) {
+  str = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (str.length % 4) str += '=';
+  return Uint8Array.from(atob(str), c => c.charCodeAt(0));
+}
+
+async function encodeShare(m) {
+  const bytes = new TextEncoder().encode(JSON.stringify(m));
+  if (window.CompressionStream) {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+      return 'z' + b64url(new Uint8Array(await new Response(stream).arrayBuffer()));
+    } catch { /* unkomprimiert */ }
+  }
+  return 'j' + b64url(bytes);
+}
+
+async function decodeShare(text) {
+  let code = String(text || '').trim();
+  const m = code.match(/#d=([A-Za-z0-9_-]+)/);
+  code = m ? m[1] : code.replace(/^d=/, '');
+  if (!/^[zj][A-Za-z0-9_-]+$/.test(code)) throw new Error('Kein gültiger Link oder Code.');
+  const bytes = unb64url(code.slice(1));
+  let json;
+  if (code[0] === 'z') {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    json = await new Response(stream).text();
+  } else json = new TextDecoder().decode(bytes);
+  const obj = JSON.parse(json);
+  if (!Array.isArray(obj.states) || !Array.isArray(obj.transitions)) throw new Error('Ungültiges Diagramm.');
+  return obj;
+}
+
+function loadModel(m, msg) {
+  pushUndo();
+  model = normalizeModel(m);
+  selected = null;
+  nameInput.value = model.name;
+  changed();
+  fit();
+  status(msg);
+}
+
+async function openShare() {
+  const code = await encodeShare(model);
+  const link = location.href.split('#')[0] + '#d=' + code;
+  openDialog('Teilen', body => {
+    body.appendChild(info('Der Link enthält das ganze Diagramm. Es wird nirgends hochgeladen.'));
+    const ta = codeArea(link, 4);
+    body.appendChild(ta);
+    body.appendChild(buttonRow([['Link kopieren', () => copyText(link, ta)]]));
+    if (location.protocol === 'file:') {
+      body.appendChild(info('Die App läuft gerade als lokale Datei. Deshalb öffnet der Link das Diagramm nur auf diesem Computer direkt. ' +
+        'Andere fügen den Link unten unter „Link oder Code laden“ in ihre eigene Kopie der App ein.', 'info warn-box'));
+    }
+    body.appendChild(document.createElement('hr'));
+    const inp = document.createElement('textarea');
+    inp.className = 'mono';
+    inp.rows = 3;
+    inp.spellcheck = false;
+    inp.placeholder = 'Geteilten Link oder Code hier einfügen';
+    body.appendChild(field('Link oder Code laden', inp));
+    const err = info('', 'info err');
+    body.appendChild(buttonRow([['Laden', async () => {
+      try {
+        const m = await decodeShare(inp.value);
+        dlg.close();
+        loadModel(m, 'Geteiltes Diagramm geladen – Rückgängig mit Strg+Z');
+      } catch (e) { err.textContent = '⚠ ' + e.message; }
+    }]]));
+    body.appendChild(err);
+  });
+}
+
+/* ---------------- Farbschema ---------------- */
+
+const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+
+function setSvgPalette(p) {
+  svg.querySelector('#arrow path').setAttribute('fill', p.line);
+  svg.querySelector('#arrowSel path').setAttribute('fill', p.sel);
+  svg.querySelector('#arrowUsed path').setAttribute('fill', p.ok);
+  gridPattern.querySelector('circle').setAttribute('fill', p.grid);
+  svg.querySelector('#shadow feDropShadow').setAttribute('flood-opacity', p.shadow);
+}
+
+function applyTheme() {
+  const dark = themePref === 'dark' || (themePref === 'system' && darkMq.matches);
+  if (themePref === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.dataset.theme = themePref;
+  C = dark ? PALETTES.dark : PALETTES.light;
+  setSvgPalette(C);
+  const b = document.getElementById('btnTheme');
+  b.textContent = { system: '◐', light: '☀', dark: '☾' }[themePref];
+  b.title = 'Farbschema: ' + { system: 'wie System', light: 'hell', dark: 'dunkel' }[themePref] + ' (klicken zum Wechseln)';
+  render();
+}
+darkMq.addEventListener('change', () => { if (themePref === 'system') applyTheme(); });
+
+document.getElementById('btnTheme').addEventListener('click', () => {
+  themePref = { system: 'light', light: 'dark', dark: 'system' }[themePref];
+  try { localStorage.setItem(THEME_KEY, themePref); } catch { /* egal */ }
+  applyTheme();
+  status('Farbschema: ' + { system: 'wie System', light: 'hell', dark: 'dunkel' }[themePref]);
+});
 
 function exportSvg() {
   const r = buildExportSvg();
@@ -2087,6 +2945,8 @@ document.getElementById('fileInput').addEventListener('change', e => {
 document.getElementById('btnSave').addEventListener('click', saveJson);
 document.getElementById('btnSvg').addEventListener('click', exportSvg);
 document.getElementById('btnPng').addEventListener('click', exportPng);
+document.getElementById('btnTikz').addEventListener('click', openTikz);
+document.getElementById('btnShare').addEventListener('click', openShare);
 document.getElementById('btnUndo').addEventListener('click', undo);
 document.getElementById('btnRedo').addEventListener('click', redo);
 document.getElementById('btnFit').addEventListener('click', fit);
@@ -2135,14 +2995,27 @@ function exampleModel() {
     model = normalizeModel(saved.model);
     if (saved.view) view = saved.view;
     simWord.value = saved.word || '';
+    regexText = saved.regex || '';
+    plusMode = saved.plusMode === 'plus' ? 'plus' : 'union';
+    if (saved.compareB?.states) compareB = normalizeModel(saved.compareB);
   } else {
     model = exampleModel();
   }
+  try { themePref = localStorage.getItem(THEME_KEY) || 'system'; } catch { /* egal */ }
+  if (!['system', 'light', 'dark'].includes(themePref)) themePref = 'system';
   nameInput.value = model.name;
   setMode('select');
   updateKindUi();
-  render();
+  applyTheme();
   renderPanel();
   updateButtons();
   if (!saved?.view) fit();
+
+  // Geteilter Link (#d=…) öffnet das Diagramm
+  if (location.hash.startsWith('#d=')) {
+    decodeShare(location.hash)
+      .then(m => loadModel(m, 'Geteiltes Diagramm geöffnet – Rückgängig mit Strg+Z'))
+      .catch(e => status('Link konnte nicht gelesen werden: ' + e.message))
+      .finally(() => history.replaceState(null, '', location.pathname + location.search));
+  }
 })();

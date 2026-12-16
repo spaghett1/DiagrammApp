@@ -8,18 +8,41 @@
 </head>
 <body>
   <header class="toolbar">
-    <input id="diagramName" class="diagram-name" title="Diagrammname" spellcheck="false">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="8" cy="20" r="5.5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="24" cy="20" r="5.5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="24" cy="20" r="2.6" class="hot" fill="currentColor"/>
+        <path d="M10.5 15.2 C 13 8.5, 19 8.5, 21.5 15.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <path d="M18.4 13.6 L 21.6 15.6 L 22.4 11.9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <input id="diagramName" class="diagram-name" title="Diagrammname" spellcheck="false">
+    </div>
 
     <select id="kindSelect" class="kind-select" title="Diagrammtyp / Automatenmodell"></select>
 
+    <div class="spacer"></div>
+
+    <div class="actions">
     <div class="group">
       <button id="btnNew" title="Neues leeres Diagramm">Neu</button>
       <button id="btnOpen" title="Diagramm (.json) öffnen">Öffnen…</button>
       <button id="btnSave" title="Als .json speichern (Strg+S)">Speichern</button>
-      <button id="btnSvg" title="Als SVG-Bild exportieren">SVG</button>
-      <button id="btnPng" title="Als PNG-Bild exportieren">PNG</button>
+      <button id="btnShare" title="Per Link teilen oder einen geteilten Link laden">Teilen</button>
       <input type="file" id="fileInput" accept=".json,application/json" hidden>
     </div>
+
+    <div class="group">
+      <button id="btnSvg" title="Als SVG-Bild exportieren">SVG</button>
+      <button id="btnPng" title="Als PNG-Bild exportieren">PNG</button>
+      <button id="btnTikz" title="Als LaTeX/TikZ-Code exportieren">TikZ</button>
+    </div>
+
+    <div class="group">
+      <button id="btnTheme" title="Farbschema wechseln">◐</button>
+    </div>
+
+    <div class="break"></div>
 
     <div class="group" id="tools">
       <button data-mode="select" title="Auswählen / Verschieben (V)">⬚ Auswählen</button>
@@ -34,6 +57,7 @@
       <button id="btnRedo" title="Wiederholen (Strg+Y)">↷</button>
       <button id="btnFit" title="Alles anzeigen (F)">⤢ Einpassen</button>
     </div>
+    </div>
   </header>
 
   <main>
@@ -41,8 +65,11 @@
       <svg id="canvas" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
-            <circle cx="1" cy="1" r="1" fill="#cfd4de"/>
+            <circle cx="1" cy="1" r="1" fill="#dcdcd5"/>
           </pattern>
+          <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+            <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#10121a" flood-opacity="0.13"/>
+          </filter>
           <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5"
                   markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
             <path d="M0,0 L10,5 L0,10 z" fill="#4a4f5c"/>
@@ -77,6 +104,13 @@
   </main>
 
   <div id="status"></div>
+
+  <dialog id="dlg">
+    <div class="dlg-head"><b id="dlgTitle"></b><button id="dlgClose" title="Schließen (Esc)">✕</button></div>
+    <div id="dlgBody"></div>
+  </dialog>
+
+  <script src="automata.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
